@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+description="GPS Tag EC21 box service"
+supervisor=supervise-daemon
+command=/usr/local/bin/gps-tag-box
+command_args="run"
+# Through syslog: grep gps-tag-box /var/log/messages
+output_logger="logger -t gps-tag-box -p user.info"
+error_logger="logger -t gps-tag-box -p user.err"
+# Restarted 2 s after it exits or its hang guard aborts it, without limit.
+respawn_delay=2
+respawn_max=0
+# Time for the service to tidy up on stop (watchdog off, GNSS off, LED off).
+retry="TERM/30/KILL/5"
+
+depend() {
+	need ec21d ec21-boardd
+}

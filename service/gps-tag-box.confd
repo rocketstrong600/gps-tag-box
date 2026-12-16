@@ -1,0 +1,19 @@
+# Settings for gps-tag-box (/etc/conf.d/gps-tag-box).
+# Restart after changes: rc-service gps-tag-box restart
+
+export BOX_ID="box-1"
+# MQTT broker host/port (10.42.0.1 is the host over USB ECM; use server LAN/public IP in the field).
+export MQTT_HOST="10.42.0.1"
+export MQTT_PORT="1883"
+export MQTT_USER="box"
+export MQTT_PASS="BoxPassword"
+
+# Persistent data dir on NAND overlay for store-and-forward event outbox.
+export BOX_DATA_DIR="/data/gps-tag-box"
+# GNSS fix interval (ms) and telemetry publish interval (s).
+export BOX_GNSS_MS="5000"
+export BOX_TELEMETRY_S="5"
+# STM32 watchdog timeout in seconds (0 disables).
+export BOX_WATCHDOG_S="180"
+
+export RUST_LOG="info"

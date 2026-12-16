@@ -1,0 +1,24 @@
+[package]
+name = "gps-tag-box"
+version = "0.1.0"
+edition = "2021"
+description = "EC21-AU game box service connecting ec21d, ec21-boardd, and gps-tag-server over MQTT"
+
+[dependencies]
+box-proto = { path = "../gps-tag-server/crates/box-proto", features = ["json", "postcard"] }
+ec21-client = { path = "../../Mixed/ec21-mainline-alpine/rust/crates/ec21-client" }
+rumqttc = { version = "0.24", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt", "macros", "time", "signal", "sync", "process", "net", "io-util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
