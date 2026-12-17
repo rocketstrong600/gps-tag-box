@@ -185,6 +185,7 @@ pub struct WasmHost {
     engine: Engine,
     wasm_path: PathBuf,
     active: LoadedModule,
+    consecutive_traps: u8,
 }
 
 impl WasmHost {
@@ -231,6 +232,7 @@ impl WasmHost {
             engine,
             wasm_path,
             active,
+            consecutive_traps: 0,
         })
     }
 
@@ -247,19 +249,57 @@ impl WasmHost {
         recovery_init: &GuestInput,
     ) -> (Vec<HostAction>, bool) {
         match self.active.call_handle(input) {
-            Ok(actions) => (actions, false),
+            Ok(actions) => {
+                self.consecutive_traps = 0;
+                (actions, false)
+            }
             Err(e) => {
-                tracing::error!("wasm guest error: {e}; re-instantiating fresh guest");
-                let bytes = self.active.bytes.clone();
+                self.consecutive_traps = self.consecutive_traps.saturating_add(1);
+                tracing::error!(
+                    "wasm guest error (trap #{}): {e}; re-instantiating guest",
+                    self.consecutive_traps
+                );
+                // If a persisted OTA module traps repeatedly (>=3 consecutive traps), fall back
+                // to the known-good embedded module instead of looping forever (R4).
+                let fallback_to_embedded =
+                    self.consecutive_traps >= 3 && self.active.bytes.as_slice() != EMBEDDED_WASM;
+                let bytes = if fallback_to_embedded {
+                    tracing::warn!(
+                        "persisted wasm trapped {} times in a row; falling back to embedded box_logic.wasm",
+                        self.consecutive_traps
+                    );
+                    let _ = std::fs::remove_file(&self.wasm_path);
+                    EMBEDDED_WASM.to_vec()
+                } else {
+                    self.active.bytes.clone()
+                };
                 match LoadedModule::from_bytes(&self.engine, bytes) {
                     Ok(mut fresh) => match fresh.call_handle(recovery_init) {
                         Ok(init_acts) => {
                             self.active = fresh;
+                            if fallback_to_embedded {
+                                self.consecutive_traps = 0;
+                            }
                             (init_acts, true)
                         }
                         Err(init_err) => {
                             tracing::error!("guest recovery Init failed: {init_err}");
-                            (Vec::new(), true)
+                            // Last-resort embedded fallback if recovery Init failed on an OTA module.
+                            if !fallback_to_embedded
+                                && self.active.bytes.as_slice() != EMBEDDED_WASM
+                            {
+                                if let Ok(mut emb) =
+                                    LoadedModule::from_bytes(&self.engine, EMBEDDED_WASM.to_vec())
+                                {
+                                    if let Ok(emb_acts) = emb.call_handle(recovery_init) {
+                                        let _ = std::fs::remove_file(&self.wasm_path);
+                                        self.active = emb;
+                                        self.consecutive_traps = 0;
+                                        return (emb_acts, true);
+                                    }
+                                }
+                            }
+                            (Vec::new(), false)
                         }
                     },
                     Err(re_err) => {
@@ -300,16 +340,22 @@ impl WasmHost {
             .map_err(|e| format!("failed to persist OTA wasm to {}: {e}", self.wasm_path.display()))?;
 
         self.active = candidate;
+        self.consecutive_traps = 0;
         Ok((actual, init_actions))
     }
 }
 
 fn persist_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let tmp = path.with_extension("wasm.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+    }
     std::fs::rename(&tmp, path).map_err(|e| e.to_string())
 }
 

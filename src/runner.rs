@@ -105,9 +105,10 @@ struct Runner {
     st: Arc<Mutex<BoxRuntimeState>>,
     outbox: Arc<Mutex<EventOutbox>>,
     wasm: Arc<Mutex<WasmHost>>,
-    /// Serializes NFC writes, VoLTE calls, and OTA updates so conflicting commands never interleave (R4).
+    /// Serializes NFC writes, VoLTE calls, audio cache updates, and OTA updates (R4, R8).
     nfc_lock: Arc<tokio::sync::Mutex<()>>,
     call_lock: Arc<tokio::sync::Mutex<()>>,
+    audio_lock: Arc<tokio::sync::Mutex<()>>,
     ota_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -146,6 +147,7 @@ pub async fn run(cfg: Config) -> crate::Result<()> {
 
     let nfc_lock = Arc::new(tokio::sync::Mutex::new(()));
     let call_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let audio_lock = Arc::new(tokio::sync::Mutex::new(()));
     let ota_lock = Arc::new(tokio::sync::Mutex::new(()));
 
     loop {
@@ -164,6 +166,7 @@ pub async fn run(cfg: Config) -> crate::Result<()> {
             wasm: wasm.clone(),
             nfc_lock: nfc_lock.clone(),
             call_lock: call_lock.clone(),
+            audio_lock: audio_lock.clone(),
             ota_lock: ota_lock.clone(),
         });
 
@@ -240,7 +243,10 @@ impl Runner {
                 },
                 ev = modem_events.recv() => match ev {
                     Ok(ev) => self.clone().on_daemon_event(ev).await,
-                    Err(RecvError::Lagged(n)) => tracing::warn!("missed {n} modem events"),
+                    Err(RecvError::Lagged(n)) => {
+                        tracing::warn!("missed {n} modem events; resampling Pin 3 GPIO");
+                        self.resample_pin3().await;
+                    }
                     Err(RecvError::Closed) => return Ok(Exit::Reconnect),
                 },
                 ev = board_events.recv() => match ev {
@@ -277,9 +283,34 @@ impl Runner {
             let mut host = self.wasm.lock().unwrap();
             host.handle(&input, &recovery)
         };
-        self.execute_actions(actions).await;
+        // On trap recovery, suppress `SetActiveCurses([])` from fresh Init so the host's
+        // authoritative `curse_jobs` mirror isn't wiped right before replay (C1)!
+        self.execute_actions_inner(actions, recovered).await;
         if recovered {
             self.replay_host_enforcement_state().await;
+        }
+    }
+
+    async fn resample_pin3(&self) {
+        let pin = proto::GpioWatchParams::new(proto::PIN3_GPIO)
+            .bias(proto::GpioBias::PullUp)
+            .debounce_ms(50);
+        if let Ok(g) = self.d.modem.call::<proto::GpioWatch>(pin).await {
+            let pulled = !g.high;
+            let prev = {
+                let mut st = self.st.lock().unwrap();
+                let prev = st.ribbon_pulled;
+                st.ribbon_pulled = pulled;
+                prev
+            };
+            if prev != pulled {
+                tracing::info!("Pin 3 resampled after lag: pulled={pulled}");
+                self.dispatch_guest(GuestInput::Pin3Changed {
+                    now_unix: unix_now(),
+                    pulled,
+                })
+                .await;
+            }
         }
     }
 
@@ -329,6 +360,10 @@ impl Runner {
     }
 
     async fn execute_actions(&self, actions: Vec<HostAction>) {
+        self.execute_actions_inner(actions, false).await;
+    }
+
+    async fn execute_actions_inner(&self, actions: Vec<HostAction>, preserve_curse_mirror: bool) {
         // Track whether any hardware RPC in this batch failed so an accompanying SendAck
         // reports real hardware failure instead of a false-positive ok=true (C4).
         let mut hw_err: Option<String> = None;
@@ -355,8 +390,14 @@ impl Runner {
                         window_ms,
                         holdoff_ms,
                     };
-                    if let Err(e) = self.d.board.call::<proto::BoardGuard>(p).await {
-                        tracing::warn!("board.guard: {e}");
+                    // Retry once on transient board RPC failure so enforcement isn't silently stale (R2).
+                    let mut res = self.d.board.call::<proto::BoardGuard>(p.clone()).await;
+                    if res.is_err() {
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        res = self.d.board.call::<proto::BoardGuard>(p).await;
+                    }
+                    if let Err(e) = res {
+                        tracing::warn!("board.guard failed after retry: {e}");
                         hw_err.get_or_insert_with(|| format!("board.guard: {e}"));
                     }
                 }
@@ -434,9 +475,11 @@ impl Runner {
                     warn_err("mqtt.ack", self.mqtt.publish_ack(&ack).await);
                 }
                 HostAction::SetActiveCurses(ids) => {
-                    let mut st = self.st.lock().unwrap();
-                    st.active_curse_ids = ids.clone();
-                    st.curse_jobs.retain(|j| ids.contains(&j.curse_id));
+                    if !preserve_curse_mirror {
+                        let mut st = self.st.lock().unwrap();
+                        st.active_curse_ids = ids.clone();
+                        st.curse_jobs.retain(|j| ids.contains(&j.curse_id));
+                    }
                 }
                 HostAction::Log(msg) => {
                     tracing::info!("[wasm] {msg}");
@@ -445,7 +488,8 @@ impl Runner {
         }
     }
 
-    /// Serialized NFC write with pre-read skip (EEPROM wear protection) and post-write readback verification (C4, R4).
+    /// Serialized NFC write with pre-read skip (EEPROM wear protection), bounded retry (R1),
+    /// and post-write readback verification (C4, R4).
     async fn write_claim_nfc_verified(&self, uri: &str, code: &str) -> Result<bool, String> {
         let _guard = self.nfc_lock.lock().await;
         let want = vec![NdefRecord::uri(uri), NdefRecord::text(code)];
@@ -459,24 +503,37 @@ impl Runner {
             return Ok(false);
         }
 
-        self.d
-            .board
-            .call::<proto::BoardNfcWriteNdef>(proto::NdefParams {
-                records: want.clone(),
-            })
-            .await
-            .map_err(|e| format!("nfc write failed: {e}"))?;
+        let mut last_err = String::new();
+        for attempt in 1..=3u8 {
+            if attempt > 1 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            if let Err(e) = self
+                .d
+                .board
+                .call::<proto::BoardNfcWriteNdef>(proto::NdefParams {
+                    records: want.clone(),
+                })
+                .await
+            {
+                last_err = format!("nfc write attempt {attempt} failed: {e}");
+                tracing::warn!("{last_err}");
+                continue;
+            }
 
-        let readback = self
-            .d
-            .board
-            .call::<proto::BoardNfcReadNdef>(())
-            .await
-            .map_err(|e| format!("nfc readback verify failed: {e}"))?;
-        if readback != want {
-            return Err("nfc readback mismatch after write".to_string());
+            match self.d.board.call::<proto::BoardNfcReadNdef>(()).await {
+                Ok(readback) if readback == want => return Ok(true),
+                Ok(_) => {
+                    last_err = format!("nfc readback mismatch after write (attempt {attempt})");
+                    tracing::warn!("{last_err}");
+                }
+                Err(e) => {
+                    last_err = format!("nfc readback verify attempt {attempt} failed: {e}");
+                    tracing::warn!("{last_err}");
+                }
+            }
         }
-        Ok(true)
+        Err(last_err)
     }
 
     async fn setup(&self, guard: &HangGuard) {
@@ -773,7 +830,12 @@ impl Runner {
     }
 
     async fn handle_command(self: Arc<Self>, env: CommandEnvelope) {
-        tracing::info!("MQTT command {}: {:?}", env.req_id, env.cmd);
+        // Redact sensitive payloads (SMS bodies, phone numbers, rolling NFC claim URI/code) (C4).
+        tracing::info!(
+            "MQTT command {}: {}",
+            env.req_id,
+            redact_command_summary(&env.cmd)
+        );
 
         match env.cmd {
             // Application-level outbox receipt from server (C5) — no ACK needed.
@@ -913,6 +975,7 @@ impl Runner {
                         rtt_ms: None,
                     }
                 } else {
+                    let _audio_guard = self.audio_lock.lock().await;
                     let pinned = self.st.lock().unwrap().pinned_audio.clone();
                     match audio_cache::ensure_clip(
                         &self.cfg.data_dir,
@@ -1026,28 +1089,34 @@ impl Runner {
             };
         }
 
-        let clip_path = match audio_cache::ensure_clip(
-            &self.cfg.data_dir,
-            clip_url,
-            clip_sha256,
-            None,
-        )
-        .await
-        {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!("call audio fetch failed: {e}");
-                return CommandAck {
-                    req_id,
-                    ok: false,
-                    message: Some(e),
-                    rtt_ms: None,
-                };
+        let clip_path = {
+            let _audio_guard = self.audio_lock.lock().await;
+            let pinned = self.st.lock().unwrap().pinned_audio.clone();
+            match audio_cache::ensure_clip(
+                &self.cfg.data_dir,
+                clip_url,
+                clip_sha256,
+                pinned.as_deref(),
+            )
+            .await
+            {
+                Ok(p) => {
+                    // Pin while still holding `audio_lock` so concurrent PrefetchAudio can never evict it (R8).
+                    self.st.lock().unwrap().pinned_audio = Some(p.clone());
+                    p
+                }
+                Err(e) => {
+                    tracing::warn!("call audio fetch failed: {e}");
+                    return CommandAck {
+                        req_id,
+                        ok: false,
+                        message: Some(e),
+                        rtt_ms: None,
+                    };
+                }
             }
         };
 
-        // Pin the selected clip so concurrent PrefetchAudio cannot evict it before playback completes (B4).
-        self.st.lock().unwrap().pinned_audio = Some(clip_path.clone());
         let ack = self
             .run_volte_call(req_id, to, &clip_path, ring_timeout_secs)
             .await;
@@ -1257,7 +1326,8 @@ impl Runner {
         match swap_res {
             Ok((new_sha, init_actions)) => {
                 tracing::info!("OTA WASM hot-swapped to {}", wasm_host::short_sha(&new_sha));
-                self.execute_actions(init_actions).await;
+                // Preserve host-mirrored active curses during fresh Init before replaying them (C1)!
+                self.execute_actions_inner(init_actions, true).await;
                 self.replay_host_enforcement_state().await;
                 self.publish_online_status().await;
                 CommandAck {
@@ -1323,6 +1393,42 @@ fn redact_phone(phone: &str) -> String {
     }
     let tail = &trimmed[trimmed.len() - 4..];
     format!("***{tail}")
+}
+
+fn redact_command_summary(cmd: &BoxCommand) -> String {
+    match cmd {
+        BoxCommand::Ping => "Ping".to_string(),
+        BoxCommand::SetGnss { enabled, interval_ms } => {
+            format!("SetGnss(enabled={enabled}, interval_ms={interval_ms:?})")
+        }
+        BoxCommand::SetClaimNfc { .. } => "SetClaimNfc([redacted])".to_string(),
+        BoxCommand::SetRibbonLock { enabled, .. } => format!("SetRibbonLock(enabled={enabled})"),
+        BoxCommand::StartCurse(job) => format!("StartCurse(curse_id={})", job.curse_id),
+        BoxCommand::CancelCurse { curse_id } => format!("CancelCurse(curse_id={curse_id})"),
+        BoxCommand::SyncCurses { active } => format!("SyncCurses(count={})", active.len()),
+        BoxCommand::SetGuard { check, levels, .. } => {
+            format!("SetGuard(check={check:?}, levels={})", levels.len())
+        }
+        BoxCommand::SetLed(mode) => format!("SetLed({mode:?})"),
+        BoxCommand::PlaySound { name, repeat } => format!("PlaySound(name={name}, repeat={repeat})"),
+        BoxCommand::PlayRtttl { repeat, .. } => format!("PlayRtttl(repeat={repeat})"),
+        BoxCommand::BuzzerStop => "BuzzerStop".to_string(),
+        BoxCommand::SetVolume { percent } => format!("SetVolume({percent}%)"),
+        BoxCommand::SendSms { to, .. } => format!("SendSms(to={}, body=[redacted])", redact_phone(to)),
+        BoxCommand::PlaceCall { to, clip_sha256, .. } => format!(
+            "PlaceCall(to={}, clip={})",
+            redact_phone(to),
+            wasm_host::short_sha(clip_sha256)
+        ),
+        BoxCommand::PrefetchAudio { clip_sha256, .. } => {
+            format!("PrefetchAudio(clip={})", wasm_host::short_sha(clip_sha256))
+        }
+        BoxCommand::UpdateWasm { sha256, .. } => {
+            format!("UpdateWasm(sha={})", wasm_host::short_sha(sha256))
+        }
+        BoxCommand::AckEvent { event_id } => format!("AckEvent({event_id})"),
+        BoxCommand::PowerOff { wake_on_nfc } => format!("PowerOff(wake_on_nfc={wake_on_nfc})"),
+    }
 }
 
 fn unix_now() -> i64 {

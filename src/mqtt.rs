@@ -66,8 +66,8 @@ impl MqttHandle {
                 match eventloop.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         tracing::info!("MQTT connected; subscribing to {cmd_topic}");
-                        conn_flag.store(true, Ordering::Relaxed);
                         // Spawn subscribe off the poll loop so a full client queue can never deadlock eventloop.poll() (R3).
+                        // Wait for SubAck before announcing readiness so initial NFC sync never races ahead of subscription (R1).
                         let c = sub_client.clone();
                         let topic = cmd_topic.clone();
                         tokio::spawn(async move {
@@ -75,8 +75,14 @@ impl MqttHandle {
                                 tracing::warn!("MQTT subscribe failed: {e}");
                             }
                         });
-                        if sig_tx.try_send(MqttSignal::Connected).is_err() {
-                            tracing::warn!("MQTT signal queue full; dropped Connected signal");
+                    }
+                    Ok(Event::Incoming(Packet::SubAck(_))) => {
+                        let was = conn_flag.swap(true, Ordering::Relaxed);
+                        if !was {
+                            tracing::info!("MQTT subscription active on {cmd_topic}");
+                            if sig_tx.try_send(MqttSignal::Connected).is_err() {
+                                tracing::warn!("MQTT signal queue full; dropped Connected signal");
+                            }
                         }
                     }
                     Ok(Event::Incoming(Packet::Publish(p))) => {

@@ -106,6 +106,20 @@ fn prune_cache(audio_dir: &Path, keep: &Path, pinned: Option<&Path>, cap_bytes: 
 
     for entry in entries.flatten() {
         let path = entry.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        // Clean up orphaned `.wav.tmp` files older than 5 minutes so NAND never leaks (R8).
+        if name.ends_with(".wav.tmp") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if let Ok(age) = modified.elapsed() {
+                        if age.as_secs() > 300 {
+                            let _ = std::fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if path.extension().and_then(|e| e.to_str()) != Some("wav") {
             continue;
         }

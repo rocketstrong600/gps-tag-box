@@ -42,7 +42,20 @@ impl EventOutbox {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         let pid = std::process::id();
-        let boot_tag = format!("{now_ms:x}-{pid:x}");
+        // Mix OS entropy from /dev/urandom so wall-clock resets can never repeat an event_id (R5).
+        let rand_u64 = {
+            use std::io::Read;
+            let mut buf = [0u8; 8];
+            if fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut buf))
+                .is_ok()
+            {
+                u64::from_le_bytes(buf)
+            } else {
+                now_ms ^ ((pid as u64) << 32)
+            }
+        };
+        let boot_tag = format!("{rand_u64:016x}-{pid:x}");
 
         Self {
             path,
