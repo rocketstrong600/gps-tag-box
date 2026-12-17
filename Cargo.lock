@@ -38,6 +38,7 @@ dependencies = [
 [[package]]
 name = "box-proto"
 version = "0.1.0"
+source = "git+https://github.com/rocketstrong600/gps-tag-server?branch=main#566c96247c0d58747ff0cd25bdec1bfd2d3fe0bb"
 dependencies = [
  "postcard",
  "serde",
@@ -109,6 +110,7 @@ dependencies = [
 [[package]]
 name = "ec21-client"
 version = "0.1.0"
+source = "git+https://github.com/rocketstrong600/ec21-mainline-alpine?branch=main#df90b8a59949be9cc9fb3cdd91f2d6e367df8608"
 dependencies = [
  "ec21-proto",
  "serde",
@@ -120,6 +122,7 @@ dependencies = [
 [[package]]
 name = "ec21-proto"
 version = "0.1.0"
+source = "git+https://github.com/rocketstrong600/ec21-mainline-alpine?branch=main#df90b8a59949be9cc9fb3cdd91f2d6e367df8608"
 dependencies = [
  "serde",
  "serde_json",

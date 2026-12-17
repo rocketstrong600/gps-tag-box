@@ -26,9 +26,9 @@ use wasmi::{
 
 /// Compiled fallback `box_logic.wasm` bundled into the host binary so a freshly
 /// flashed box always boots with working Pin 3 + curse logic even with zero network.
-const EMBEDDED_WASM: &[u8] = include_bytes!(
-    "../../gps-tag-server/crates/box-logic/target/wasm32-unknown-unknown/release/box_logic.wasm"
-);
+/// Vendored from gps-tag-server by `scripts/update-logic-wasm.sh`; provenance in
+/// `assets/box_logic.wasm.txt`.
+const EMBEDDED_WASM: &[u8] = include_bytes!("../assets/box_logic.wasm");
 
 /// Hard cap on linear memory a guest instance may allocate (4 MiB on 128 MiB EC21).
 const MAX_GUEST_MEMORY_BYTES: usize = 4 * 1024 * 1024;

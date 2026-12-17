@@ -1,0 +1,9 @@
+# Opt-in local override: `cargo --config .cargo/local-deps.toml <cmd>` builds against sibling
+# checkouts instead of the pinned git commits. Cargo then rewrites Cargo.lock without
+# the pins, so `git checkout Cargo.lock` before committing.
+[patch."https://github.com/rocketstrong600/gps-tag-server"]
+box-proto = { path = "../gps-tag-server/crates/box-proto" }
+
+[patch."https://github.com/rocketstrong600/ec21-mainline-alpine"]
+ec21-client = { path = "../../Mixed/ec21-mainline-alpine/rust/crates/ec21-client" }
+ec21-proto = { path = "../../Mixed/ec21-mainline-alpine/rust/crates/ec21-proto" }

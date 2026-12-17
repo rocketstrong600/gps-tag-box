@@ -5,8 +5,8 @@ edition = "2021"
 description = "EC21-AU game box service connecting ec21d, ec21-boardd, and gps-tag-server over MQTT"
 
 [dependencies]
-box-proto = { path = "../gps-tag-server/crates/box-proto", features = ["json", "postcard"] }
-ec21-client = { path = "../../Mixed/ec21-mainline-alpine/rust/crates/ec21-client" }
+box-proto = { git = "https://github.com/rocketstrong600/gps-tag-server", branch = "main", features = ["json", "postcard"] }
+ec21-client = { git = "https://github.com/rocketstrong600/ec21-mainline-alpine", branch = "main" }
 rumqttc = { version = "0.24", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
